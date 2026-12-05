@@ -140,6 +140,12 @@
       modal.style.display = "none";
     });
 
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && modal.style.display === "block") {
+        modal.style.display = "none";
+      }
+    });
+
     modal.querySelector("#dooley-feedback-submit").addEventListener("click", async () => {
       const desc = modal.querySelector("#dooley-feedback-desc").value.trim();
       const type = modal.querySelector("#dooley-feedback-type").value;
@@ -152,73 +158,76 @@
         return;
       }
 
-      const payload = {
-        submission_id: crypto.randomUUID(),
-        timestamp: new Date().toISOString(),
-        source_site: window.location.hostname || "local-test",
-        user_description: desc,
-        category_hint: type,
-        reporter_email: email || undefined,
-        url: redactCredentials(window.location.href),
-        viewport: { width: window.innerWidth, height: window.innerHeight },
-        user_agent: navigator.userAgent,
-        console_logs: [...errorLogs],
-        network_errors: [...networkErrors]
-      };
+      const submitBtn = modal.querySelector("#dooley-feedback-submit");
+      submitBtn.disabled = true;
 
-      let authToken = null;
       try {
-        if (window.dooleyAuth && typeof window.dooleyAuth.currentUser?.getIdToken === "function") {
-          authToken = await window.dooleyAuth.currentUser.getIdToken();
-        } else if (window.firebase?.auth && typeof window.firebase.auth === "function") {
-          const fbAuth = window.firebase.auth();
-          if (fbAuth?.currentUser && typeof fbAuth.currentUser.getIdToken === "function") {
-            authToken = await fbAuth.currentUser.getIdToken();
+        const payload = {
+          submission_id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          source_site: window.location.hostname || "local-test",
+          user_description: desc,
+          category_hint: type,
+          reporter_email: email || undefined,
+          url: redactCredentials(window.location.href),
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          user_agent: navigator.userAgent,
+          console_logs: [...errorLogs],
+          network_errors: [...networkErrors]
+        };
+
+        let authToken = null;
+        try {
+          if (window.dooleyAuth && typeof window.dooleyAuth.currentUser?.getIdToken === "function") {
+            authToken = await window.dooleyAuth.currentUser.getIdToken();
+          } else if (window.firebase?.auth && typeof window.firebase.auth === "function") {
+            const fbAuth = window.firebase.auth();
+            if (fbAuth?.currentUser && typeof fbAuth.currentUser.getIdToken === "function") {
+              authToken = await fbAuth.currentUser.getIdToken();
+            }
+          } else if (window.__dooley_auth_token) {
+            authToken = window.__dooley_auth_token;
           }
-        } else if (window.__dooley_auth_token) {
-          authToken = window.__dooley_auth_token;
+        } catch (authErr) {
+          console.warn("Failed to retrieve auth token for feedback submission:", authErr);
         }
-      } catch (authErr) {
-        console.warn("Failed to retrieve auth token for feedback submission:", authErr);
-      }
 
-      if (authToken) {
-        payload.auth_token = authToken;
-      }
+        const headers = { "Content-Type": "application/json" };
+        if (authToken) {
+          headers["Authorization"] = `Bearer ${authToken}`;
+        }
 
-      const headers = { "Content-Type": "application/json" };
-      if (authToken) {
-        headers["Authorization"] = `Bearer ${authToken}`;
-      }
+        const endpoint = window.DOOLEY_FEEDBACK_ENDPOINT || "/api/feedback";
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            headers: headers,
+            body: JSON.stringify(payload)
+          });
 
-      const endpoint = window.DOOLEY_FEEDBACK_ENDPOINT || "/api/feedback";
-      try {
-        const resp = await fetch(endpoint, {
-          method: "POST",
-          headers: headers,
-          body: JSON.stringify(payload)
-        });
-
-        if (resp.ok) {
-          msg.innerText = "Thank you! Feedback received.";
-          msg.style.color = "#16a34a";
-          msg.style.display = "block";
-          setTimeout(() => {
-            modal.style.display = "none";
-            msg.style.display = "none";
-            modal.querySelector("#dooley-feedback-desc").value = "";
-          }, 2000);
-        } else {
-          console.error("Feedback submission failed with server error status:", resp.status, resp.statusText, await resp.text());
+          if (resp.ok) {
+            msg.innerText = "Thank you! Feedback received.";
+            msg.style.color = "#16a34a";
+            msg.style.display = "block";
+            setTimeout(() => {
+              modal.style.display = "none";
+              msg.style.display = "none";
+              modal.querySelector("#dooley-feedback-desc").value = "";
+            }, 2000);
+          } else {
+            console.error("Feedback submission failed with server error status:", resp.status, resp.statusText, await resp.text());
+            msg.innerText = "Submission failed. Please try again.";
+            msg.style.color = "#dc2626";
+            msg.style.display = "block";
+          }
+        } catch (err) {
+          console.error("Feedback submission error:", err);
           msg.innerText = "Submission failed. Please try again.";
           msg.style.color = "#dc2626";
           msg.style.display = "block";
         }
-      } catch (err) {
-        console.error("Feedback submission error:", err);
-        msg.innerText = "Submission failed. Please try again.";
-        msg.style.color = "#dc2626";
-        msg.style.display = "block";
+      } finally {
+        submitBtn.disabled = false;
       }
     });
   }
