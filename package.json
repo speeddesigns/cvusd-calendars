@@ -10,7 +10,9 @@
     "dev": "vite",
     "check": "tsc --noEmit",
     "build": "npm run check && vite build",
-    "test": "npm run build && node --test tests/*.test.mjs",
+    "test": "npm run build && node --test --test-concurrency=1 tests/*.test.mjs && npm run test:hosting && npm run test:browser",
+    "test:hosting": "firebase emulators:exec --only hosting --project demo-cvusd-calendar-atlas \"node --test tests/hosting.integration.mjs\"",
+    "test:browser": "node --test tests/browser.integration.mjs",
     "firebase:emulate": "npm run build && firebase emulators:start --only hosting",
     "firebase:deploy": "npm run build && firebase deploy --only hosting"
   },
@@ -22,7 +24,9 @@
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.2",
+    "axe-core": "4.12.1",
     "firebase-tools": "15.25.1",
+    "playwright": "1.62.0",
     "typescript": "5.9.3",
     "vite": "8.0.13"
   }

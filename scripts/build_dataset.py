@@ -7,8 +7,10 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -19,7 +21,7 @@ from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from urllib.request import Request, urlopen
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dateutil import parser as date_parser
 from dateutil.rrule import rrulestr
@@ -28,6 +30,19 @@ from dateutil.rrule import rrulestr
 DISTRICT_NAME = "Castro Valley Unified School District"
 DEFAULT_TIMEZONE = "America/Los_Angeles"
 USER_AGENT = "cvusd-calendar-dataset/1.0 (+public calendar research)"
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_DATASET_BYTES = 25 * 1024 * 1024
+MAX_EVENTS = 25_000
+MAX_PUBLICATION_CALENDARS = 500
+MAX_SOURCE_CALENDARS = 500
+MAX_DISCOVERY_ERRORS = 500
+MAX_EVENT_TITLE_CHARS = 300
+MAX_EVENT_DESCRIPTION_CHARS = 20_000
+MAX_EVENT_DESCRIPTION_TEXT_CHARS = 10_000
+MAX_EVENT_LOCATION_CHARS = 500
+MAX_URL_CHARS = 2_048
+MAX_IDENTITY_CHARS = 512
+MAX_GENERIC_TEXT_CHARS = 20_000
 
 OFFICIAL_ORGANIZATIONS = [
     ("Castro Valley Unified School District", "https://www.cv.k12.ca.us/"),
@@ -56,6 +71,57 @@ INSTRUCTIONAL_PDF_URL = (
 )
 INSTRUCTIONAL_PAGE_URL = "https://www.cv.k12.ca.us/district-instructional-calendar"
 ATHLETICS_CALENDAR_URL = "https://sites.google.com/cv.k12.ca.us/cvhsathletics/calendar"
+
+APPROVED_FETCH_HOSTS = frozenset(
+    {
+        *(urlparse(site_url).hostname or "" for _, site_url in OFFICIAL_ORGANIZATIONS),
+        "calendar.google.com",
+        "cv.k12.ca.us",
+        "cvadult.org",
+        "drive.google.com",
+        "files.smartsites.parentsquare.com",
+        "sites.google.com",
+        "westalamedacountyconference.org",
+    }
+)
+
+EVENT_SCHEMA = frozenset(
+    {
+        "id",
+        "source_event_id",
+        "title",
+        "start",
+        "end",
+        "end_time_known",
+        "all_day",
+        "timezone",
+        "description",
+        "description_text",
+        "location",
+        "url",
+        "source_calendar",
+        "published_via",
+    }
+)
+SOURCE_CALENDAR_SCHEMA = frozenset({"calendar_id", "calendar_name", "feed_id", "feed_source"})
+PUBLICATION_PROVENANCE_SCHEMA = frozenset(
+    {"calendar_key", "organization", "calendar_page_url", "endpoint"}
+)
+
+
+class SourceValidationError(ValueError):
+    """Raised when a remote fetch violates the checked-in source policy."""
+
+
+class DatasetValidationError(ValueError):
+    """Raised when a candidate dataset is not safe to promote."""
+
+    def __init__(self, issues: Iterable[str]) -> None:
+        self.issues = tuple(issues)
+        preview = "; ".join(self.issues[:10])
+        if len(self.issues) > 10:
+            preview += f"; and {len(self.issues) - 10} more"
+        super().__init__(preview)
 
 
 def all_day_event(
@@ -156,7 +222,35 @@ def iso_z(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def validate_fetch_url(url: str) -> None:
+    if len(url) > MAX_URL_CHARS:
+        raise SourceValidationError(f"source URL exceeds {MAX_URL_CHARS} characters")
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https":
+        raise SourceValidationError(f"source URL must use HTTPS: {url}")
+    if parsed.username or parsed.password:
+        raise SourceValidationError("source URL must not contain credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SourceValidationError("source URL contains an invalid port") from exc
+    if port not in (None, 443):
+        raise SourceValidationError(f"source URL uses an unapproved port: {url}")
+    if hostname not in APPROVED_FETCH_HOSTS:
+        raise SourceValidationError(f"source host is not allowlisted: {hostname or '<missing>'}")
+
+
+def expected_content_types(accept: str) -> frozenset[str]:
+    if "application/json" in accept:
+        return frozenset({"application/json", "text/json"})
+    if "text/calendar" in accept:
+        return frozenset({"text/calendar", "application/ics", "text/plain"})
+    return frozenset({"text/html", "application/xhtml+xml"})
+
+
 def fetch_text(url: str, accept: str = "text/html,*/*", retries: int = 3) -> str:
+    validate_fetch_url(url)
     request = Request(
         url,
         headers={
@@ -169,8 +263,32 @@ def fetch_text(url: str, accept: str = "text/html,*/*", retries: int = 3) -> str
     for attempt in range(retries):
         try:
             with urlopen(request, timeout=30) as response:
+                final_url = response.geturl()
+                validate_fetch_url(final_url)
+                content_type = response.headers.get_content_type().lower()
+                allowed_types = expected_content_types(accept)
+                if content_type not in allowed_types:
+                    raise SourceValidationError(
+                        f"unexpected content type {content_type!r} for {url}; expected {sorted(allowed_types)}"
+                    )
+                content_length = response.headers.get("Content-Length")
+                if content_length:
+                    try:
+                        declared_size = int(content_length)
+                    except ValueError as exc:
+                        raise SourceValidationError("response has an invalid Content-Length") from exc
+                    if declared_size > MAX_RESPONSE_BYTES:
+                        raise SourceValidationError(
+                            f"response exceeds {MAX_RESPONSE_BYTES} bytes before download"
+                        )
                 charset = response.headers.get_content_charset() or "utf-8"
-                return response.read().decode(charset, errors="replace")
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise SourceValidationError(f"response exceeds {MAX_RESPONSE_BYTES} bytes")
+                try:
+                    return body.decode(charset, errors="replace")
+                except LookupError as exc:
+                    raise SourceValidationError(f"response declares unknown charset {charset!r}") from exc
         except (HTTPError, URLError, TimeoutError) as exc:
             last_error = exc
             if attempt + 1 < retries:
@@ -929,6 +1047,399 @@ def build_dataset(window_start: date, window_end_inclusive: date) -> dict[str, A
     }
 
 
+def _expected_event_id(event: dict[str, Any]) -> str:
+    all_day = event["all_day"]
+    start_dt = parse_boundary(event["start"], all_day, event["timezone"])
+    end_dt = parse_boundary(event["end"], all_day, event["timezone"])
+    source = event["source_calendar"]
+    if source["feed_source"].startswith("google"):
+        canonical_source_id = re.sub(
+            r"@google\.com$", "", event["source_event_id"], flags=re.IGNORECASE
+        )
+        if all_day:
+            canonical_start = start_dt.date().isoformat()
+            canonical_end = end_dt.date().isoformat()
+        else:
+            canonical_start = start_dt.astimezone(timezone.utc).isoformat()
+            canonical_end = end_dt.astimezone(timezone.utc).isoformat()
+        material = "|".join(
+            ["google", canonical_source_id, canonical_start, canonical_end]
+        )
+    else:
+        material = "|".join(
+            [
+                source["feed_source"],
+                source["feed_id"],
+                event["source_event_id"],
+                start_dt.isoformat(),
+                end_dt.isoformat(),
+            ]
+        )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
+
+
+def _dataset_url_fields(value: Any, path: str = "dataset") -> Iterable[tuple[str, str]]:
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _dataset_url_fields(item, f"{path}[{index}]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            item_path = f"{path}.{key}"
+            if (
+                isinstance(item, str)
+                and item
+                and (
+                    key in {"url", "endpoint", "endpoint_template"}
+                    or key.endswith("_url")
+                    or (key == "feed_id" and "://" in item)
+                )
+            ):
+                yield item_path, item
+            yield from _dataset_url_fields(item, item_path)
+
+
+def _validate_published_url(value: str, label: str, issue: Any) -> None:
+    if len(value) > MAX_URL_CHARS:
+        issue(f"{label} exceeds {MAX_URL_CHARS} characters")
+        return
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError:
+        issue(f"{label} is malformed")
+        return
+    if parsed.scheme != "https" or not parsed.hostname:
+        issue(f"{label} must be an absolute HTTPS URL")
+    if parsed.username or parsed.password:
+        issue(f"{label} must not contain credentials")
+    if port not in (None, 443):
+        issue(f"{label} uses an unapproved port")
+
+
+def validate_dataset(dataset: Any) -> None:
+    """Validate a complete candidate before it can replace published output."""
+
+    issues: list[str] = []
+
+    def issue(message: str) -> None:
+        if len(issues) < 100:
+            issues.append(message)
+
+    if not isinstance(dataset, dict):
+        raise DatasetValidationError(["dataset root must be an object"])
+
+    expected_root = {
+        "metadata",
+        "publication_calendars",
+        "source_calendars",
+        "events",
+        "reference_calendars",
+        "discovery",
+    }
+    if set(dataset) != expected_root:
+        issue("dataset root has missing or unexpected fields")
+
+    try:
+        serialized_size = len(json.dumps(dataset, ensure_ascii=False).encode("utf-8"))
+        if serialized_size > MAX_DATASET_BYTES:
+            issue(f"dataset exceeds {MAX_DATASET_BYTES} serialized bytes")
+    except (TypeError, ValueError) as exc:
+        raise DatasetValidationError([f"dataset is not JSON serializable: {exc}"]) from exc
+
+    metadata = dataset.get("metadata")
+    events = dataset.get("events")
+    publications = dataset.get("publication_calendars")
+    source_calendars = dataset.get("source_calendars")
+    discovery = dataset.get("discovery")
+    references = dataset.get("reference_calendars")
+    if not isinstance(metadata, dict):
+        issue("metadata must be an object")
+        metadata = {}
+    if not isinstance(events, list):
+        issue("events must be an array")
+        events = []
+    if not isinstance(publications, list):
+        issue("publication_calendars must be an array")
+        publications = []
+    if not isinstance(source_calendars, list):
+        issue("source_calendars must be an array")
+        source_calendars = []
+    if not isinstance(discovery, dict):
+        issue("discovery must be an object")
+        discovery = {}
+    if not isinstance(references, list):
+        issue("reference_calendars must be an array")
+
+    if len(events) > MAX_EVENTS:
+        issue(f"event count exceeds {MAX_EVENTS}")
+    if len(publications) > MAX_PUBLICATION_CALENDARS:
+        issue(f"publication calendar count exceeds {MAX_PUBLICATION_CALENDARS}")
+    if len(source_calendars) > MAX_SOURCE_CALENDARS:
+        issue(f"source calendar count exceeds {MAX_SOURCE_CALENDARS}")
+
+    errors = discovery.get("errors")
+    organizations = discovery.get("official_organizations")
+    if not isinstance(errors, list):
+        issue("discovery.errors must be an array")
+        errors = []
+    if not isinstance(organizations, list):
+        issue("discovery.official_organizations must be an array")
+        organizations = []
+    if len(errors) > MAX_DISCOVERY_ERRORS:
+        issue(f"discovery error count exceeds {MAX_DISCOVERY_ERRORS}")
+    if errors:
+        issue("candidate contains collection errors and is not promotable")
+
+    for key, actual in (
+        ("event_count", len(events)),
+        ("publication_calendar_count", len(publications)),
+        ("source_calendar_count", len(source_calendars)),
+        ("official_organization_count", len(organizations)),
+        ("source_error_count", len(errors)),
+    ):
+        if metadata.get(key) != actual:
+            issue(f"metadata.{key} does not match the dataset")
+
+    try:
+        window_start = date.fromisoformat(metadata["window_start"])
+        window_end_inclusive = date.fromisoformat(metadata["window_end_inclusive"])
+        window_end_exclusive = date.fromisoformat(metadata["window_end_exclusive"])
+        if window_end_inclusive < window_start:
+            issue("metadata collection window is reversed")
+        if window_end_exclusive != window_end_inclusive + timedelta(days=1):
+            issue("metadata exclusive window end is inconsistent")
+        zone_name = metadata["timezone"]
+        ZoneInfo(zone_name)
+        generated_at = date_parser.isoparse(metadata["generated_at"])
+        if generated_at.tzinfo is None or generated_at.utcoffset() is None:
+            issue("metadata.generated_at must include an offset")
+    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+        issue(f"metadata temporal fields are invalid: {exc}")
+        window_start = date.min
+        window_end_inclusive = date.max
+
+    seen_ids: set[str] = set()
+    sortable_events: list[dict[str, Any]] = []
+    source_counts: dict[tuple[str, str, str, str], int] = defaultdict(int)
+    for index, event in enumerate(events):
+        label = f"events[{index}]"
+        if not isinstance(event, dict):
+            issue(f"{label} must be an object")
+            continue
+        if set(event) != EVENT_SCHEMA:
+            issue(f"{label} has missing or unexpected fields")
+            continue
+
+        string_limits = {
+            "id": 24,
+            "source_event_id": MAX_IDENTITY_CHARS,
+            "title": MAX_EVENT_TITLE_CHARS,
+            "start": 40,
+            "end": 40,
+            "timezone": 128,
+            "description": MAX_EVENT_DESCRIPTION_CHARS,
+            "description_text": MAX_EVENT_DESCRIPTION_TEXT_CHARS,
+            "location": MAX_EVENT_LOCATION_CHARS,
+            "url": MAX_URL_CHARS,
+        }
+        strings_valid = True
+        for field, maximum in string_limits.items():
+            field_value = event.get(field)
+            if not isinstance(field_value, str):
+                issue(f"{label}.{field} must be text")
+                strings_valid = False
+            elif len(field_value) > maximum:
+                issue(f"{label}.{field} exceeds {maximum} characters")
+                strings_valid = False
+        if not isinstance(event.get("all_day"), bool) or not isinstance(
+            event.get("end_time_known"), bool
+        ):
+            issue(f"{label} temporal flags must be booleans")
+            strings_valid = False
+        if not strings_valid:
+            continue
+        if not event["source_event_id"] or not event["title"]:
+            issue(f"{label} must retain a source ID and title")
+        if not re.fullmatch(r"[0-9a-f]{24}", event["id"]):
+            issue(f"{label}.id is not a deterministic 24-character hash")
+        if event["id"] in seen_ids:
+            issue(f"{label}.id duplicates {event['id']}")
+        seen_ids.add(event["id"])
+
+        try:
+            ZoneInfo(event["timezone"])
+            if event["all_day"]:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", event["start"]) or not re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}", event["end"]
+                ):
+                    raise ValueError("all-day boundaries must be ISO dates")
+                start_date = date.fromisoformat(event["start"])
+                end_date = date.fromisoformat(event["end"])
+                if end_date <= start_date:
+                    raise ValueError("all-day end must be exclusive and after start")
+            else:
+                offset_pattern = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{2}:\d{2}"
+                if not re.fullmatch(offset_pattern, event["start"]) or not re.fullmatch(
+                    offset_pattern, event["end"]
+                ):
+                    raise ValueError("timed boundaries must contain explicit numeric offsets")
+                start_value = date_parser.isoparse(event["start"])
+                end_value = date_parser.isoparse(event["end"])
+                if start_value.utcoffset() is None or end_value.utcoffset() is None:
+                    raise ValueError("timed boundaries are offset-naive")
+                if end_value < start_value or (event["end_time_known"] and end_value <= start_value):
+                    raise ValueError("timed interval is not positive")
+                start_date = start_value.date()
+            if not (window_start <= start_date <= window_end_inclusive):
+                raise ValueError("start is outside the inclusive collection window")
+        except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+            issue(f"{label} has invalid temporal data: {exc}")
+
+        source = event.get("source_calendar")
+        if not isinstance(source, dict) or set(source) != SOURCE_CALENDAR_SCHEMA:
+            issue(f"{label}.source_calendar is incomplete")
+            source = None
+        elif not all(
+            isinstance(source.get(field), str) and source[field] and len(source[field]) <= MAX_IDENTITY_CHARS
+            for field in SOURCE_CALENDAR_SCHEMA
+        ):
+            issue(f"{label}.source_calendar has an invalid identity field")
+            source = None
+
+        provenance = event.get("published_via")
+        if not isinstance(provenance, list) or not provenance:
+            issue(f"{label}.published_via must contain provenance")
+        else:
+            for publication_index, publication in enumerate(provenance):
+                provenance_label = f"{label}.published_via[{publication_index}]"
+                if not isinstance(publication, dict) or set(publication) != PUBLICATION_PROVENANCE_SCHEMA:
+                    issue(f"{provenance_label} is incomplete")
+                    continue
+                if not all(
+                    isinstance(publication.get(field), str) and publication[field]
+                    for field in PUBLICATION_PROVENANCE_SCHEMA
+                ):
+                    issue(f"{provenance_label} has an empty or non-text field")
+
+        if source is not None:
+            source_counts[
+                (
+                    source["calendar_id"],
+                    source["calendar_name"],
+                    source["feed_id"],
+                    source["feed_source"],
+                )
+            ] += 1
+            try:
+                if event["id"] != _expected_event_id(event):
+                    issue(f"{label}.id does not match normalized source identity")
+            except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+                issue(f"{label}.id cannot be reproduced: {exc}")
+        sortable_events.append(event)
+
+    expected_order = sorted(
+        sortable_events,
+        key=lambda value: (value["start"], value["title"].casefold(), value["id"]),
+    )
+    if [event["id"] for event in sortable_events] != [event["id"] for event in expected_order]:
+        issue("events are not deterministically ordered")
+
+    expected_sources = [
+        {
+            "calendar_id": key[0],
+            "calendar_name": key[1],
+            "feed_id": key[2],
+            "feed_source": key[3],
+            "event_count": count,
+        }
+        for key, count in sorted(source_counts.items())
+    ]
+    if source_calendars != expected_sources:
+        issue("source_calendars does not match event provenance counts")
+
+    for path, value in _dataset_url_fields(dataset):
+        _validate_published_url(value, path, issue)
+
+    def validate_text_bounds(value: Any, path: str = "dataset") -> None:
+        if isinstance(value, str) and len(value) > MAX_GENERIC_TEXT_CHARS:
+            issue(f"{path} exceeds {MAX_GENERIC_TEXT_CHARS} characters")
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                validate_text_bounds(item, f"{path}[{index}]")
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                validate_text_bounds(item, f"{path}.{key}")
+
+    validate_text_bounds(dataset)
+    if issues:
+        raise DatasetValidationError(issues)
+
+
+def _stage_bytes(target: Path, content: bytes) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(file_descriptor, "wb") as output:
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+    return temporary_path
+
+
+def promote_dataset(dataset: dict[str, Any], targets: Iterable[Path]) -> None:
+    """Validate and replace all requested outputs with rollback on partial failure."""
+
+    validate_dataset(dataset)
+    serialized = (json.dumps(dataset, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(serialized) > MAX_DATASET_BYTES:
+        raise DatasetValidationError([f"serialized dataset exceeds {MAX_DATASET_BYTES} bytes"])
+
+    resolved_targets: list[Path] = []
+    seen_targets: set[Path] = set()
+    for value in targets:
+        target = Path(value).resolve()
+        if target not in seen_targets:
+            seen_targets.add(target)
+            resolved_targets.append(target)
+    if not resolved_targets:
+        raise ValueError("at least one promotion target is required")
+
+    original_content = {
+        target: target.read_bytes() if target.exists() else None for target in resolved_targets
+    }
+    staged = {target: _stage_bytes(target, serialized) for target in resolved_targets}
+    promoted: list[Path] = []
+    try:
+        for target in resolved_targets:
+            os.replace(staged[target], target)
+            promoted.append(target)
+    except Exception as promotion_error:
+        rollback_errors: list[Exception] = []
+        for target in reversed(promoted):
+            try:
+                prior = original_content[target]
+                if prior is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(_stage_bytes(target, prior), target)
+            except Exception as rollback_error:  # noqa: BLE001
+                rollback_errors.append(rollback_error)
+        if rollback_errors:
+            raise RuntimeError(
+                f"dataset promotion failed and rollback was incomplete: {rollback_errors}"
+            ) from promotion_error
+        raise
+    finally:
+        for temporary_path in staged.values():
+            temporary_path.unlink(missing_ok=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=date.fromisoformat, default=date(2026, 8, 2))
@@ -945,6 +1456,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Do not update the calendar UI's public dataset",
     )
+    parser.add_argument(
+        "--promote-from",
+        type=Path,
+        help="Validate and atomically promote an existing scratch JSON file without collecting again",
+    )
     parser.add_argument("--discover-only", action="store_true")
     return parser.parse_args()
 
@@ -953,19 +1469,40 @@ def main() -> int:
     args = parse_args()
     if args.end < args.start:
         raise SystemExit("--end must be on or after --start")
+    if args.discover_only and args.promote_from:
+        raise SystemExit("--discover-only and --promote-from cannot be combined")
     if args.discover_only:
         discoveries, errors = discover_calendars()
         print(json.dumps({"discoveries": discoveries, "errors": errors}, indent=2, ensure_ascii=False))
         return 0
-    dataset = build_dataset(args.start, args.end)
-    serialized_dataset = json.dumps(dataset, indent=2, ensure_ascii=False) + "\n"
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(serialized_dataset, encoding="utf-8")
-    eprint(f"Wrote {dataset['metadata']['event_count']} events to {args.output}")
+    if args.promote_from:
+        try:
+            candidate_bytes = args.promote_from.read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"Could not read promotion candidate {args.promote_from}: {exc}") from exc
+        if len(candidate_bytes) > MAX_DATASET_BYTES:
+            raise SystemExit(f"Promotion candidate exceeds {MAX_DATASET_BYTES} bytes")
+        try:
+            dataset = json.loads(candidate_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"Promotion candidate is not valid UTF-8 JSON: {exc}") from exc
+    else:
+        dataset = build_dataset(args.start, args.end)
+    targets = [args.output]
+    if not args.skip_web_output:
+        targets.append(args.web_output)
+    try:
+        promote_dataset(dataset, targets)
+    except DatasetValidationError as exc:
+        eprint("Dataset validation failed; existing validated outputs were not replaced:")
+        for item in exc.issues:
+            eprint(f"- {item}")
+        return 1
+    if args.promote_from:
+        eprint(f"Validated promotion candidate {args.promote_from}")
+    eprint(f"Promoted {dataset['metadata']['event_count']} validated events to {args.output}")
     if not args.skip_web_output and args.web_output.resolve() != args.output.resolve():
-        args.web_output.parent.mkdir(parents=True, exist_ok=True)
-        args.web_output.write_text(serialized_dataset, encoding="utf-8")
-        eprint(f"Mirrored dataset to {args.web_output}")
+        eprint(f"Mirrored validated dataset to {args.web_output}")
     return 0
 
 

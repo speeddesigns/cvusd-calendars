@@ -2,8 +2,10 @@
 
 CVUSD Calendar Atlas is a community-built, source-linked view of public events
 published by Castro Valley Unified School District and its school and program
-websites. It is the first independent Dooley World project and is intended for
-`https://cvusd.dooley.world`.
+websites. It is the first independent Dooley World project. Its expected public
+address is `https://cvusd.dooley.world`; DNS and HTTPS are currently observable,
+but repository governance keeps the subdomain approval pending until explicit
+owner approval is recorded.
 
 This is not an official district service. Dates can change; follow an event's
 source link to confirm time-sensitive details.
@@ -28,11 +30,16 @@ source link to confirm time-sensitive details.
   supplements, recurrence expansion, and de-duplication.
 - `KNOWLEDGE.md` - source map, API behavior, gaps, and refresh runbook.
 - `.specify/` and `specs/` - adopted Dooley World constitution and feature specs.
+- `docs/governance-alignment.md` - architecture inventory, gap matrix, and
+  external changes awaiting approval.
+- `docs/deployment.md` - CLI-first setup, deployment design, verification,
+  rollback, and incident recovery.
 - `AGENTS.md` - durable instructions for Codex and other automated contributors.
 
 ## Local development
 
-Requirements: Node.js 24 and npm 10 or newer.
+Requirements: Node.js 24 and npm 10 or newer. A data refresh additionally needs
+Python 3 and `python-dateutil`.
 
 ```powershell
 npm install
@@ -70,18 +77,27 @@ SmartSites query intervals and cross-publication recurrence de-duplication.
 
 ## Hosting and deployment
 
-The production build is a static Vite bundle in `dist/` and is configured for a
-dedicated Firebase Hosting project. The CVUSD project owns its deployment,
-security, budget, quota, and failure boundary separately from the
-`dooley.world` hub.
+The production build is a static Vite bundle in `dist/` and the repository
+targets the project-specific Firebase alias `dooley-world-cvusd`. The CVUSD
+application must own its deployment, security, budget, quota, monitoring, and
+failure boundary separately from the `dooley.world` hub. The repository does not
+prove that every external control is configured; review the audit and runbook
+before an approved production change.
 
-Production deployment uses GitHub Actions and Google Workload Identity
-Federation. No service-account key or other long-lived Google credential belongs
-in GitHub or this repository.
+Production deployment is designed around GitHub Actions and Google Workload
+Identity Federation restricted to this repository and `main`. No service-account
+key or other long-lived credential belongs in GitHub or this repository. Human
+authentication is CLI-first through `gh`, `gcloud`, and the repository-local
+Firebase CLI; browser automation must never sign in.
 
 ## Governance
 
-The local constitution adopts Dooley World Constitution 1.0.0 in full and adds
-CVUSD-specific rules for reproducible source-linked data and honest coverage.
-Project specifications may add stricter constraints but cannot weaken that
-baseline.
+The local CVUSD Project Constitution is version 1.1.0 and contains a verbatim
+copy of Dooley World Constitution 1.0.0 as its non-waivable baseline. It adds
+stricter CVUSD rules for reproducible source-linked data, honest coverage,
+authentication, and the independent production boundary. Project
+specifications may add stricter constraints but cannot weaken that baseline.
+
+The active governance-alignment feature is
+`specs/002-governance-alignment`. Material work follows Spec Kit in order:
+specify, clarify if needed, plan, tasks, analyze, then implement.

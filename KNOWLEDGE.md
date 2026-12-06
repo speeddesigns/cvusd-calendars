@@ -97,6 +97,45 @@ Classified employee work-year calendars are intentionally outside the public-eve
 - HTML descriptions are retained as `description`, with a plain-text `description_text` for search and display.
 - Every event retains `source_calendar` and one or more `published_via` records.
 
+## Source allowlist and publication validation
+
+Collection is fail-closed. `scripts/build_dataset.py` only requests HTTPS on
+port 443 from these checked-in source groups:
+
+- the exact hosts in `OFFICIAL_ORGANIZATIONS`, plus the `cv.k12.ca.us` and
+  `cvadult.org` redirect variants;
+- `calendar.google.com` for public ICS;
+- `sites.google.com` and `drive.google.com` for known official linked calendar
+  surfaces;
+- `files.smartsites.parentsquare.com` for the approved instructional-calendar
+  source; and
+- `westalamedacountyconference.org` for the documented athletics legacy source.
+
+Both the requested URL and the final redirect URL must remain inside that
+allowlist. URL credentials, non-HTTPS schemes, and non-443 ports are rejected.
+Adding a fetch host is a reviewed source-coverage change: confirm that an
+official organization controls or deliberately links the exact surface, update
+the allowlist and this file together, and exercise it in a scratch build before
+promotion. Published event and provenance links may use other hosts supplied by
+an approved source, but every published link must still be an absolute HTTPS URL
+without embedded credentials or a non-standard port.
+
+Remote responses are accepted only with the expected HTML, JSON, or calendar
+content type and are capped at 10 MiB after redirects. The completed JSON is
+capped at 25 MiB, 25,000 events, 500 publication calendars, and 500 source
+calendars. Event fields are capped at 300 characters for titles, 20,000 for raw
+descriptions, 10,000 for display text, 500 for locations, 512 for source
+identity fields, and 2,048 for URLs. These limits are deliberately above the
+current validated maxima and must be reviewed from evidence rather than raised
+automatically when a source exceeds them.
+
+Before promotion, validation requires the exact dataset and event schemas,
+matching metadata counts, zero collection errors, valid IANA timezones,
+explicit numeric offsets for timed events, positive intervals, exclusive
+all-day ends, in-window starts, deterministic IDs and ordering, complete source
+and publication provenance, safe URLs, correct source-calendar counts, and the
+intended dated archive/public mirror pair.
+
 ## Refresh recipe
 
 From the repository root:
@@ -109,6 +148,37 @@ python scripts/build_dataset.py `
 ```
 
 The builder automatically writes the UI mirror to `public/data/cvusd_events.json`. Use `--skip-web-output` only when intentionally producing a scratch dataset, or provide a different mirror path with `--web-output`.
+
+For a release candidate, collect and validate away from the published pair
+first:
+
+```powershell
+python scripts/build_dataset.py `
+  --start 2026-08-02 `
+  --end 2027-08-02 `
+  --output work/cvusd_events_candidate.json `
+  --skip-web-output
+```
+
+Review the candidate's metadata, organizations, publications, sources, event
+counts, and any coverage change. Then promote that exact file without another
+network collection:
+
+```powershell
+python scripts/build_dataset.py `
+  --promote-from work/cvusd_events_candidate.json `
+  --output data/cvusd_events_2026-08-02_to_2027-08-02.json `
+  --web-output public/data/cvusd_events.json
+```
+
+Promotion validates again, stages complete files beside each target, and uses
+atomic replacement with rollback if replacing the pair is interrupted. An
+invalid candidate, collection error, unsafe redirect, unexpected content type,
+oversized response, or failed promotion leaves the last validated archive and
+public mirror in place. Preserve the console diagnostics, use
+`--discover-only` when source discovery needs investigation, correct or
+document the source condition, and rerun the scratch collection. Never copy a
+failed candidate over either published file by hand.
 
 For a later rolling window, change the dates and dated archive filename. Then update this file’s snapshot section and the README. Review any changed source errors, organization coverage, and availability notes instead of comparing only the event count.
 
@@ -130,7 +200,8 @@ Confirm that:
 2. `metadata.event_count` equals `events.Count`.
 3. Events fall inside the inclusive collection window.
 4. Events are sorted by start, case-folded title, and ID.
-5. `discovery.errors` is empty or every error is understood and documented.
+5. `discovery.errors` is empty. Investigate and document every error, but do not
+   promote a candidate while any collection error remains.
 6. The dated archive and UI mirror are byte-for-byte identical.
 7. `npm test` succeeds from the repository root.
 
@@ -149,7 +220,6 @@ School level is a UI-derived field based on non-district organizations in `publi
 Local development:
 
 ```powershell
-cd web
 npm run dev
 ```
 
@@ -160,3 +230,9 @@ npm run build
 ```
 
 The key maintenance invariant is simple: refresh with the builder, let it update both JSON files, then rebuild the site.
+
+Deployment authentication, production verification, rollback, billing/quota
+review, DNS escalation, and incident recovery are documented in
+`docs/deployment.md`. The architecture audit, current security/accessibility
+gaps, and external changes awaiting approval are in
+`docs/governance-alignment.md`.

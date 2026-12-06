@@ -8,6 +8,13 @@ node_modules/
 !.yarn/releases/
 !.yarn/versions/
 
+# Python collector environments and bytecode
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
 # Builds, test output, and local tool state
 dist/
 coverage/
@@ -21,7 +28,9 @@ work/
 
 # Local logs and operating-system files
 .DS_Store
+Thumbs.db
 *.pem
+*.key
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
